@@ -54,8 +54,7 @@ test('claimNextJob respects INGESTION_ALLOWED_JOB_TYPES filter', async () => {
         calls.push(args);
         return { id: 'job-1', type: 'FETCH', status: 'QUEUED' };
       },
-      findUnique: async () => ({ id: 'job-1', type: 'FETCH', status: 'RUNNING' }),
-      updateMany: async () => ({ count: 1 }),
+      updateManyAndReturn: async ({ data }) => [{ id: 'job-1', type: 'FETCH', ...data }],
     },
   };
 
@@ -74,8 +73,7 @@ test('claimNextJob without filter does not constrain type', async () => {
         calls.push(args);
         return null;
       },
-      findUnique: async () => null,
-      updateMany: async () => ({ count: 0 }),
+      updateManyAndReturn: async () => [],
     },
   };
 

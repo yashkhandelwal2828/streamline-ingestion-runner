@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 type CatalogRefreshInput = {
   source: string;
   pagesToScan: number;
@@ -73,6 +75,23 @@ type PlatformAvailabilityInput = {
   capturedAt?: Date;
 };
 
+export type IngestionClaim = {
+  id: string;
+  claimToken: string;
+};
+
+export type IngestionJobEffects = {
+  enqueueJob: (job: Record<string, any>) => Promise<any>;
+  enqueueJobs: (jobs: Record<string, any>[]) => Promise<void>;
+  createSnapshot: (snapshot: Record<string, any>) => Promise<any>;
+  deleteSnapshotById?: (snapshotId: string) => Promise<number>;
+  upsertMovie?: (movie: Record<string, any>) => Promise<{ id: number } & Record<string, any>>;
+  replacePlatformAvailability?: (movieId: number, records: Array<Record<string, any>>) => Promise<any>;
+  setInternalState?: (key: string, value: unknown, now?: Date) => Promise<any>;
+  updateMovieById?: (movieId: number, data: Record<string, any>) => Promise<any>;
+  updateMovieByTmdbId?: (tmdbId: number, mediaType: 'movie' | 'tv', data: Record<string, any>) => Promise<any>;
+};
+
 type IngestionJobRecord = {
   id: string;
   dedupeKey: string;
@@ -87,6 +106,9 @@ type IngestionStore = {
 const DEFAULT_REGION = 'IN';
 const DEFAULT_RETENTION_DAYS = 1;
 const ACTIVE_JOB_STATUSES = ['QUEUED', 'RUNNING'];
+const RELEASE_CLAIM = { claimToken: null, lockedAt: null, lastHeartbeatAt: null };
+const ENQUEUE_BATCH_SIZE = 1000;
+const COMPLETION_TRANSACTION_TIMEOUT_MS = 30_000;
 
 const getSnapshotRetentionDays = (env: Record<string, string | undefined> = process.env) => {
   const parsed = Number.parseInt(String(env.INGESTION_SNAPSHOT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS), 10);
@@ -332,12 +354,12 @@ type IngestionStoreOptions = {
   allowedJobTypes?: readonly string[];
 };
 
-export const createPrismaIngestionStore = (prisma: {
+type IngestionDatabase = {
   ingestionJob: {
     findFirst: (args?: any) => Promise<IngestionJobRecord | null>;
     create: (args: any) => Promise<IngestionJobRecord>;
-    findUnique?: (args: any) => Promise<any>;
-    update?: (args: any) => Promise<any>;
+    createMany?: (args: any) => Promise<{ count: number }>;
+    updateManyAndReturn?: (args: any) => Promise<any[]>;
     updateMany?: (args: any) => Promise<{ count: number }>;
     findMany?: (args: any) => Promise<any[]>;
     count?: (args: any) => Promise<number>;
@@ -360,8 +382,14 @@ export const createPrismaIngestionStore = (prisma: {
     deleteMany: (args: any) => Promise<any>;
     createMany: (args: any) => Promise<any>;
   };
-  $transaction?: (arg: any) => Promise<any>;
-}, options: IngestionStoreOptions = {}) => {
+  $transaction?: (arg: any, options?: { timeout?: number }) => Promise<any>;
+};
+
+export const createPrismaIngestionStore = (
+  prisma: IngestionDatabase,
+  options: IngestionStoreOptions = {},
+  transactionScoped = false,
+) => {
   const allowedJobTypes = (options.allowedJobTypes ?? []).filter(Boolean);
 
   const findActiveJobByDedupeKey = async (dedupeKey: string) => {
@@ -384,6 +412,25 @@ export const createPrismaIngestionStore = (prisma: {
     });
   };
 
+  const updateClaim = async (
+    claim: IngestionClaim,
+    data: Record<string, any>,
+    database = prisma,
+  ): Promise<boolean> => {
+    if (!claim.claimToken) {
+      return false;
+    }
+    if (!database.ingestionJob.updateMany) {
+      throw new Error('Job transitions require Prisma ingestionJob.updateMany support');
+    }
+
+    const result = await database.ingestionJob.updateMany({
+      where: { id: claim.id, status: 'RUNNING', claimToken: claim.claimToken },
+      data: { ...data, ...RELEASE_CLAIM },
+    });
+    return result.count === 1;
+  };
+
   return {
     findActiveJobByDedupeKey,
     createJob,
@@ -394,6 +441,37 @@ export const createPrismaIngestionStore = (prisma: {
       }
 
       return createJob(data);
+    },
+    async enqueueJobs(jobs: Record<string, any>[]) {
+      if (jobs.length === 0) {
+        return;
+      }
+      if (!prisma.ingestionJob.findMany || !prisma.ingestionJob.createMany) {
+        throw new Error('enqueueJobs requires Prisma ingestionJob.findMany and createMany support');
+      }
+
+      // Keep each query below PostgreSQL's parameter limit for large catalog batches.
+      for (let offset = 0; offset < jobs.length; offset += ENQUEUE_BATCH_SIZE) {
+        const batch = jobs.slice(offset, offset + ENQUEUE_BATCH_SIZE);
+        const active = await prisma.ingestionJob.findMany({
+          where: {
+            dedupeKey: { in: batch.map((job) => job.dedupeKey) },
+            status: { in: ACTIVE_JOB_STATUSES },
+          },
+          select: { dedupeKey: true },
+        });
+        const seen = new Set(active.map((job) => job.dedupeKey));
+        const newJobs = batch.filter((job) => {
+          if (seen.has(job.dedupeKey)) {
+            return false;
+          }
+          seen.add(job.dedupeKey);
+          return true;
+        });
+        if (newJobs.length > 0) {
+          await prisma.ingestionJob.createMany({ data: newJobs });
+        }
+      }
     },
     async findActiveCatalogIngestionJob() {
       if (!prisma.ingestionJob.findFirst) {
@@ -418,21 +496,15 @@ export const createPrismaIngestionStore = (prisma: {
       });
     },
     async claimNextJob(now = new Date()) {
-      if (!prisma.ingestionJob.findUnique || !prisma.ingestionJob.updateMany) {
-        throw new Error('claimNextJob requires Prisma ingestionJob.findUnique and updateMany support');
+      if (!prisma.ingestionJob.updateManyAndReturn) {
+        throw new Error('claimNextJob requires Prisma ingestionJob.updateManyAndReturn support');
       }
 
-      const claimWhere: Record<string, unknown> = {
+      const claimWhere = {
         status: 'QUEUED',
-        availableAt: {
-          lte: now,
-        },
+        availableAt: { lte: now },
+        ...(allowedJobTypes.length > 0 ? { type: { in: allowedJobTypes } } : {}),
       };
-
-      if (allowedJobTypes.length > 0) {
-        claimWhere.type = { in: allowedJobTypes };
-      }
-
       const candidate = await prisma.ingestionJob.findFirst({
         where: claimWhere,
         orderBy: [
@@ -440,150 +512,120 @@ export const createPrismaIngestionStore = (prisma: {
           { availableAt: 'asc' },
           { createdAt: 'asc' },
         ],
+        select: { id: true },
       });
 
       if (!candidate) {
         return null;
       }
 
-      const claimed = await prisma.ingestionJob.updateMany({
-        where: {
-          id: candidate.id,
-          status: 'QUEUED',
-        },
+      const [claimed] = await prisma.ingestionJob.updateManyAndReturn({
+        where: { ...claimWhere, id: candidate.id },
         data: {
           status: 'RUNNING',
+          claimToken: randomUUID(),
           lockedAt: now,
           startedAt: now,
           lastHeartbeatAt: now,
           errorMessage: null,
         },
       });
-
-      if (claimed.count === 0) {
-        return null;
+      return claimed ?? null;
+    },
+    async completeJob(
+      claim: IngestionClaim,
+      details: Record<string, any> = {},
+      applyEffects?: (store: IngestionJobEffects) => Promise<void>,
+    ): Promise<boolean> {
+      const data = {
+        status: 'COMPLETED',
+        completedAt: new Date(),
+        errorMessage: null,
+        payload: details.payload ?? undefined,
+      };
+      if (!applyEffects) {
+        return updateClaim(claim, data);
+      }
+      if (!prisma.$transaction) {
+        throw new Error('Job completion with effects requires Prisma transaction support');
       }
 
-      return prisma.ingestionJob.findUnique({
-        where: { id: candidate.id },
+      // Acquire the claim row before any downstream writes. Everything commits or rolls back together.
+      // Provider requests run before this transaction starts.
+      return prisma.$transaction(async (tx: IngestionDatabase) => {
+        if (!(await updateClaim(claim, data, tx))) {
+          return false;
+        }
+
+        await applyEffects(createPrismaIngestionStore(tx, options, true));
+        return true;
+      }, { timeout: COMPLETION_TRANSACTION_TIMEOUT_MS });
+    },
+    async rescheduleJob(claim: IngestionClaim, details: { errorMessage: string; availableAt: Date }) {
+      return updateClaim(claim, {
+        status: 'QUEUED',
+        attempts: { increment: 1 },
+        availableAt: details.availableAt,
+        failedAt: new Date(),
+        errorMessage: details.errorMessage,
       });
     },
-    async completeJob(jobId: string, details: Record<string, any> = {}) {
-      if (!prisma.ingestionJob.update) {
-        throw new Error('completeJob requires Prisma ingestionJob.update support');
-      }
-
-      return prisma.ingestionJob.update({
-        where: { id: jobId },
-        data: {
-          status: 'COMPLETED',
-          completedAt: new Date(),
-          lockedAt: null,
-          lastHeartbeatAt: null,
-          errorMessage: null,
-          payload: details.payload ?? undefined,
-        },
-      });
-    },
-    async rescheduleJob(jobId: string, details: { errorMessage: string; availableAt: Date }) {
-      if (!prisma.ingestionJob.update || !prisma.ingestionJob.findUnique) {
-        throw new Error('rescheduleJob requires Prisma ingestionJob.findUnique and update support');
-      }
-
-      const current = await prisma.ingestionJob.findUnique({ where: { id: jobId } });
-      return prisma.ingestionJob.update({
-        where: { id: jobId },
-        data: {
-          status: 'QUEUED',
-          attempts: (current?.attempts ?? 0) + 1,
-          availableAt: details.availableAt,
-          failedAt: new Date(),
-          lockedAt: null,
-          lastHeartbeatAt: null,
-          errorMessage: details.errorMessage,
-        },
-      });
-    },
-    async deferJob(jobId: string, details: { availableAt: Date; reason?: string | null }) {
-      if (!prisma.ingestionJob.update) {
-        throw new Error('deferJob requires Prisma ingestionJob.update support');
-      }
-
-      return prisma.ingestionJob.update({
-        where: { id: jobId },
-        data: {
-          status: 'QUEUED',
-          availableAt: details.availableAt,
-          lockedAt: null,
-          lastHeartbeatAt: null,
-          errorMessage: details.reason ?? null,
-        },
+    async deferJob(claim: IngestionClaim, details: { availableAt: Date; reason?: string | null }) {
+      return updateClaim(claim, {
+        status: 'QUEUED',
+        availableAt: details.availableAt,
+        errorMessage: details.reason ?? null,
       });
     },
     async recoverStaleRunningJobs(
       now = new Date(),
       options: { staleAfterMinutes?: number; limit?: number } = {},
     ) {
-      if (!prisma.ingestionJob.findMany || !prisma.ingestionJob.update || !prisma.ingestionJob.findUnique) {
-        throw new Error('recoverStaleRunningJobs requires Prisma ingestionJob.findMany/findUnique/update support');
+      if (!prisma.ingestionJob.findMany || !prisma.ingestionJob.updateMany) {
+        throw new Error('recoverStaleRunningJobs requires Prisma ingestionJob.findMany and updateMany support');
       }
 
       const staleAfterMinutes = options.staleAfterMinutes ?? 15;
       const staleBefore = new Date(now);
       staleBefore.setUTCMinutes(staleBefore.getUTCMinutes() - staleAfterMinutes);
-      const limit = options.limit ?? 25;
-
+      const staleWhere = {
+        status: 'RUNNING',
+        OR: [
+          { lastHeartbeatAt: { lte: staleBefore } },
+          { lastHeartbeatAt: null, lockedAt: { lte: staleBefore } },
+        ],
+      };
       const staleJobs = await prisma.ingestionJob.findMany({
-        where: {
-          status: 'RUNNING',
-          OR: [
-            { lastHeartbeatAt: { lte: staleBefore } },
-            { lastHeartbeatAt: null, lockedAt: { lte: staleBefore } },
-          ],
-        },
+        where: staleWhere,
         orderBy: { lockedAt: 'asc' },
-        take: limit,
-        select: { id: true },
+        take: options.limit ?? 25,
+        select: { id: true, claimToken: true },
       });
 
+      let recovered = 0;
       for (const staleJob of staleJobs) {
-        const current = await prisma.ingestionJob.findUnique({ where: { id: staleJob.id } });
-        if (!current || current.status !== 'RUNNING') {
-          continue;
-        }
-
-        await prisma.ingestionJob.update({
-          where: { id: staleJob.id },
+        const result = await prisma.ingestionJob.updateMany({
+          where: { ...staleWhere, id: staleJob.id, claimToken: staleJob.claimToken },
           data: {
             status: 'QUEUED',
-            attempts: (current.attempts ?? 0) + 1,
+            attempts: { increment: 1 },
             availableAt: now,
             failedAt: now,
-            lockedAt: null,
-            lastHeartbeatAt: null,
             errorMessage: 'stale_running_job_recovered',
+            ...RELEASE_CLAIM,
           },
         });
+        recovered += result.count;
       }
 
-      return staleJobs.length;
+      return recovered;
     },
-    async deadLetterJob(jobId: string, details: { errorMessage: string }) {
-      if (!prisma.ingestionJob.update || !prisma.ingestionJob.findUnique) {
-        throw new Error('deadLetterJob requires Prisma ingestionJob.findUnique and update support');
-      }
-
-      const current = await prisma.ingestionJob.findUnique({ where: { id: jobId } });
-      return prisma.ingestionJob.update({
-        where: { id: jobId },
-        data: {
-          status: 'DEAD_LETTERED',
-          attempts: (current?.attempts ?? 0) + 1,
-          failedAt: new Date(),
-          lockedAt: null,
-          lastHeartbeatAt: null,
-          errorMessage: details.errorMessage,
-        },
+    async deadLetterJob(claim: IngestionClaim, details: { errorMessage: string }) {
+      return updateClaim(claim, {
+        status: 'DEAD_LETTERED',
+        attempts: { increment: 1 },
+        failedAt: new Date(),
+        errorMessage: details.errorMessage,
       });
     },
     async createSnapshot(data: any) {
@@ -668,25 +710,30 @@ export const createPrismaIngestionStore = (prisma: {
       return rows.map((row: { tmdbId: number }) => row.tmdbId);
     },
     async replacePlatformAvailability(movieId: number, records: Array<Record<string, any>>) {
-      if (!prisma.platformAvailability || !prisma.$transaction) {
-        throw new Error('replacePlatformAvailability requires Prisma platformAvailability and transaction support');
-      }
+      const replace = async (database: IngestionDatabase) => {
+        if (!database.platformAvailability) {
+          throw new Error('replacePlatformAvailability requires Prisma platformAvailability support');
+        }
 
-      const regions = Array.from(new Set(records.map((record) => record.region)));
-      return prisma.$transaction(async (tx: any) => {
-        await tx.platformAvailability.deleteMany({
+        const regions = Array.from(new Set(records.map((record) => record.region)));
+        await database.platformAvailability.deleteMany({
           where: {
             movieId,
             ...(regions.length > 0 ? { region: { in: regions } } : {}),
           },
         });
-
         if (records.length > 0) {
-          await tx.platformAvailability.createMany({
-            data: records,
-          });
+          await database.platformAvailability.createMany({ data: records });
         }
-      });
+      };
+
+      if (transactionScoped) {
+        return replace(prisma);
+      }
+      if (!prisma.$transaction) {
+        throw new Error('replacePlatformAvailability requires Prisma transaction support');
+      }
+      return prisma.$transaction(replace);
     },
     async findMovieById(movieId: number) {
       if (!prisma.movie) {
@@ -720,30 +767,25 @@ export const createPrismaIngestionStore = (prisma: {
         data,
       });
     },
-    async replayJob(jobId: string) {
-      if (!prisma.ingestionJob.findUnique || !prisma.ingestionJob.update) {
-        throw new Error('replayJob requires Prisma ingestionJob.findUnique and update support');
+    async replayJob(jobId: string, now = new Date()) {
+      if (!prisma.ingestionJob.updateManyAndReturn) {
+        throw new Error('replayJob requires Prisma ingestionJob.updateManyAndReturn support');
       }
 
-      const job = await prisma.ingestionJob.findUnique({ where: { id: jobId } });
-      if (!job) {
-        return null;
-      }
-
-      return prisma.ingestionJob.update({
+      const [replayed] = await prisma.ingestionJob.updateManyAndReturn({
         where: { id: jobId },
         data: {
           status: 'QUEUED',
           attempts: 0,
-          availableAt: new Date(),
+          availableAt: now,
           startedAt: null,
           completedAt: null,
           failedAt: null,
-          lockedAt: null,
-          lastHeartbeatAt: null,
           errorMessage: null,
+          ...RELEASE_CLAIM,
         },
       });
+      return replayed ?? null;
     },
     async listShadowJobs(limit = 50) {
       if (!prisma.ingestionJob.findMany) {

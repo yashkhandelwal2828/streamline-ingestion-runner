@@ -10,13 +10,14 @@ import {
   buildPlatformAvailabilityRecords,
   buildRawSnapshotData,
   createPrismaIngestionStore,
+  IngestionClaim,
+  IngestionJobEffects,
   normalizeRegion,
 } from './jobQueue';
 import { buildLanguageTargets, getIngestionLanguageMode, getIngestionLanguageWeights, LanguageWeight } from './languageConfig';
 import { getOmdbDailyLimit, getOmdbRetryReserve, isFallbackToGlobalEnabled } from './queueConfig';
 
-type IngestionJob = {
-  id: string;
+type IngestionJob = IngestionClaim & {
   type: string;
   source: string;
   region: string;
@@ -33,24 +34,20 @@ type IngestionStore = {
     now?: Date,
     options?: { staleAfterMinutes?: number; limit?: number },
   ) => Promise<number>;
-  completeJob: (jobId: string, details?: Record<string, any>) => Promise<any>;
-  rescheduleJob: (jobId: string, details: { errorMessage: string; availableAt: Date }) => Promise<any>;
-  deferJob?: (jobId: string, details: { availableAt: Date; reason?: string | null }) => Promise<any>;
-  deadLetterJob: (jobId: string, details: { errorMessage: string }) => Promise<any>;
-  createSnapshot: (snapshot: Record<string, any>) => Promise<any>;
+  completeJob: (
+    claim: IngestionClaim,
+    details?: Record<string, any>,
+    applyEffects?: (store: IngestionJobEffects) => Promise<void>,
+  ) => Promise<boolean>;
+  rescheduleJob: (claim: IngestionClaim, details: { errorMessage: string; availableAt: Date }) => Promise<boolean>;
+  deferJob?: (claim: IngestionClaim, details: { availableAt: Date; reason?: string | null }) => Promise<boolean>;
+  deadLetterJob: (claim: IngestionClaim, details: { errorMessage: string }) => Promise<boolean>;
   getSnapshotById?: (snapshotId: string) => Promise<{ id: string; payload: Record<string, any> } | null>;
-  deleteSnapshotById?: (snapshotId: string) => Promise<number>;
-  enqueueJob: (job: Record<string, any>) => Promise<any>;
-  upsertMovie?: (movie: Record<string, any>) => Promise<{ id: number } & Record<string, any>>;
   getMovieCount?: () => Promise<number>;
   listExistingTmdbIds?: (tmdbIds: number[], mediaType: 'movie' | 'tv') => Promise<number[]>;
   getInternalState?: (key: string) => Promise<{ value: Record<string, any>; updatedAt: Date } | null>;
-  setInternalState?: (key: string, value: unknown, now?: Date) => Promise<any>;
   getOmdbUsage?: (now?: Date) => Promise<{ regular: number; retries: number; total: number }>;
-  replacePlatformAvailability?: (movieId: number, records: Array<Record<string, any>>) => Promise<any>;
   findMovieById?: (movieId: number) => Promise<Record<string, any> | null>;
-  updateMovieById?: (movieId: number, data: Record<string, any>) => Promise<any>;
-  updateMovieByTmdbId?: (tmdbId: number, mediaType: 'movie' | 'tv', data: Record<string, any>) => Promise<any>;
   countQueuedAndRunningJobs?: () => Promise<number>;
 };
 
@@ -684,6 +681,15 @@ export const runIngestionWorkerTick = async (
   );
 };
 
+const buildFetchBatch = (
+  movieIds: number[],
+  tvIds: number[],
+  input: Omit<Parameters<typeof buildFetchJobData>[0], 'tmdbId' | 'mediaType'>,
+) => [
+  ...movieIds.map((tmdbId) => buildFetchJobData({ ...input, tmdbId, mediaType: 'movie' })),
+  ...tvIds.map((tmdbId) => buildFetchJobData({ ...input, tmdbId, mediaType: 'tv' })),
+];
+
 const processCatalogRefreshJob = async (
   store: IngestionStore,
   deps: Required<PipelineDeps>,
@@ -691,8 +697,7 @@ const processCatalogRefreshJob = async (
 ) => {
   const mode = String(job.payload.mode ?? 'discover').toLowerCase();
   if (mode === 'bootstrap_export') {
-    await processBootstrapExportJob(store, deps, job);
-    return;
+    return processBootstrapExportJob(store, deps, job);
   }
 
   const pagesToScan = Number.parseInt(String(job.payload.pagesToScan ?? 1), 10);
@@ -724,40 +729,19 @@ const processCatalogRefreshJob = async (
       })
     : await discoverIds(deps.discoverTV, pagesToScan, tvTarget, baseDiscoveryOptions);
 
-  for (const tmdbId of movieIds) {
-    await store.enqueueJob(
-      buildFetchJobData({
-        source: job.source,
-        tmdbId,
-        mediaType: 'movie',
-        region: job.region,
-        priority: job.priority,
-        shadowMode: job.shadowMode ?? false,
-        createdAt: deps.now(),
-      }),
-    );
-  }
-
-  for (const tmdbId of tvIds) {
-    await store.enqueueJob(
-      buildFetchJobData({
-        source: job.source,
-        tmdbId,
-        mediaType: 'tv',
-        region: job.region,
-        priority: job.priority,
-        shadowMode: job.shadowMode ?? false,
-        createdAt: deps.now(),
-      }),
-    );
-  }
-
-  await store.completeJob(job.id, {
-    enqueuedFetchJobs: movieIds.length + tvIds.length,
+  const batch = buildFetchBatch(movieIds, tvIds, {
+    source: job.source,
+    region: job.region,
+    priority: job.priority,
+    shadowMode: job.shadowMode ?? false,
+    createdAt: deps.now(),
+  });
+  return store.completeJob(job, {
+    enqueuedFetchJobs: batch.length,
     languageMode,
     languageWeights: useLanguageWeights ? languageWeights : [],
     minReleaseYear,
-  });
+  }, (writes) => writes.enqueueJobs(batch));
 };
 
 const processBootstrapExportJob = async (
@@ -765,8 +749,8 @@ const processBootstrapExportJob = async (
   deps: Required<PipelineDeps>,
   job: IngestionJob,
 ) => {
-  if (!store.getMovieCount || !store.getInternalState || !store.setInternalState) {
-    throw new Error('bootstrap_export mode requires getMovieCount/getInternalState/setInternalState store methods');
+  if (!store.getMovieCount || !store.getInternalState) {
+    throw new Error('bootstrap_export mode requires getMovieCount and getInternalState store methods');
   }
 
   const targetCatalogSize = Number.parseInt(String(job.payload.targetCatalogSize ?? 50_000), 10);
@@ -777,12 +761,11 @@ const processBootstrapExportJob = async (
   const currentCount = await store.getMovieCount();
 
   if (currentCount >= targetCatalogSize) {
-    await store.completeJob(job.id, {
+    return store.completeJob(job, {
       skipped: 'target_reached',
       targetCatalogSize,
       currentCount,
     });
-    return;
   }
 
   const checkpointRecord = await store.getInternalState(BOOTSTRAP_STATE_KEY);
@@ -824,53 +807,37 @@ const processBootstrapExportJob = async (
   const enqueuedMovieIds = movieScan.missingIds.slice(0, movieTarget);
   const enqueuedTvIds = tvScan.missingIds.slice(0, tvTarget);
 
-  for (const tmdbId of enqueuedMovieIds) {
-    await store.enqueueJob(
-      buildFetchJobData({
-        source: 'bootstrap',
-        tmdbId,
-        mediaType: 'movie',
-        region: job.region,
-        priority: 250,
-        shadowMode: job.shadowMode ?? false,
-        createdAt: now,
-      }),
-    );
-  }
-
-  for (const tmdbId of enqueuedTvIds) {
-    await store.enqueueJob(
-      buildFetchJobData({
-        source: 'bootstrap',
-        tmdbId,
-        mediaType: 'tv',
-        region: job.region,
-        priority: 250,
-        shadowMode: job.shadowMode ?? false,
-        createdAt: now,
-      }),
-    );
-  }
-
-  await store.setInternalState(
-    BOOTSTRAP_STATE_KEY,
-    {
-      movieDateKey: movieExport.dateKey,
-      tvDateKey: tvExport.dateKey,
-      movieOffset: movieScan.nextOffset,
-      tvOffset: tvScan.nextOffset,
-      updatedAt: now.toISOString(),
-    },
-    now,
-  );
-
-  await store.completeJob(job.id, {
+  const batch = buildFetchBatch(enqueuedMovieIds, enqueuedTvIds, {
+    source: 'bootstrap',
+    region: job.region,
+    priority: 250,
+    shadowMode: job.shadowMode ?? false,
+    createdAt: now,
+  });
+  return store.completeJob(job, {
     mode: 'bootstrap_export',
     currentCount,
     targetCatalogSize,
     scannedMovieIds: movieScan.scannedCount,
     scannedTvIds: tvScan.scannedCount,
-    enqueuedFetchJobs: enqueuedMovieIds.length + enqueuedTvIds.length,
+    enqueuedFetchJobs: batch.length,
+  }, async (writes) => {
+    if (!writes.setInternalState) {
+      throw new Error('bootstrap_export mode requires the setInternalState store method');
+    }
+
+    await writes.enqueueJobs(batch);
+    await writes.setInternalState(
+      BOOTSTRAP_STATE_KEY,
+      {
+        movieDateKey: movieExport.dateKey,
+        tvDateKey: tvExport.dateKey,
+        movieOffset: movieScan.nextOffset,
+        tvOffset: tvScan.nextOffset,
+        updatedAt: now.toISOString(),
+      },
+      now,
+    );
   });
 };
 
@@ -923,43 +890,22 @@ const processDeltaRefreshJob = async (
       )
     : await discoverIds(deps.discoverTV, pagesToScan, tvTarget, baseDiscoveryOptions);
 
-  for (const tmdbId of movieIds) {
-    await store.enqueueJob(
-      buildFetchJobData({
-        source: 'delta',
-        tmdbId,
-        mediaType: 'movie',
-        region: job.region,
-        priority: job.priority,
-        shadowMode: job.shadowMode ?? false,
-        createdAt: now,
-      }),
-    );
-  }
-
-  for (const tmdbId of tvIds) {
-    await store.enqueueJob(
-      buildFetchJobData({
-        source: 'delta',
-        tmdbId,
-        mediaType: 'tv',
-        region: job.region,
-        priority: job.priority,
-        shadowMode: job.shadowMode ?? false,
-        createdAt: now,
-      }),
-    );
-  }
-
-  await store.completeJob(job.id, {
+  const batch = buildFetchBatch(movieIds, tvIds, {
+    source: 'delta',
+    region: job.region,
+    priority: job.priority,
+    shadowMode: job.shadowMode ?? false,
+    createdAt: now,
+  });
+  return store.completeJob(job, {
     mode: 'delta_refresh',
     releaseDateGte,
     releaseDateLte,
-    enqueuedFetchJobs: movieIds.length + tvIds.length,
+    enqueuedFetchJobs: batch.length,
     languageMode,
     languageWeights: useLanguageWeights ? languageWeights : [],
     minReleaseYear,
-  });
+  }, (writes) => writes.enqueueJobs(batch));
 };
 
 const processFetchJob = async (
@@ -974,32 +920,30 @@ const processFetchJob = async (
       ? await deps.getMovieDetails(tmdbId)
       : await deps.getTVDetails(tmdbId);
 
-  const snapshot = await store.createSnapshot(
-    buildRawSnapshotData({
-      source: 'TMDB',
-      externalId: `${mediaType}:${tmdbId}`,
-      region: job.region,
-      payload: details,
-      jobId: job.id,
-      capturedAt: deps.now(),
-    }),
-  );
+  return store.completeJob(job, {}, async (writes) => {
+    const snapshot = await writes.createSnapshot(
+      buildRawSnapshotData({
+        source: 'TMDB',
+        externalId: `${mediaType}:${tmdbId}`,
+        region: job.region,
+        payload: details,
+        jobId: job.id,
+        capturedAt: deps.now(),
+      }),
+    );
 
-  await store.enqueueJob(
-    buildNormalizeJobData({
-      source: job.source,
-      tmdbId,
-      mediaType,
-      snapshotId: snapshot.id,
-      region: job.region,
-      priority: job.priority + 20,
-      shadowMode: job.shadowMode ?? false,
-      createdAt: deps.now(),
-    }),
-  );
-
-  await store.completeJob(job.id, {
-    snapshotId: snapshot.id,
+    await writes.enqueueJob(
+      buildNormalizeJobData({
+        source: job.source,
+        tmdbId,
+        mediaType,
+        snapshotId: snapshot.id,
+        region: job.region,
+        priority: job.priority + 20,
+        shadowMode: job.shadowMode ?? false,
+        createdAt: deps.now(),
+      }),
+    );
   });
 };
 
@@ -1008,8 +952,8 @@ const processNormalizeJob = async (
   deps: Required<PipelineDeps>,
   job: IngestionJob,
 ) => {
-  if (!store.getSnapshotById || !store.upsertMovie || !store.replacePlatformAvailability) {
-    throw new Error('normalize jobs require snapshot, movie, and availability store methods');
+  if (!store.getSnapshotById) {
+    throw new Error('normalize jobs require the getSnapshotById store method');
   }
 
   const snapshot = await store.getSnapshotById(String(job.payload.snapshotId));
@@ -1020,80 +964,77 @@ const processNormalizeJob = async (
   const mediaType = job.payload.mediaType as 'movie' | 'tv';
   const movieRecord = buildMovieRecordFromTmdb(snapshot.payload, mediaType);
   const minReleaseYear = getIngestionMinReleaseYear();
+  const deleteSnapshot = async (writes: IngestionJobEffects) => {
+    if (shouldDeleteTmdbSnapshotAfterNormalize() && writes.deleteSnapshotById) {
+      await writes.deleteSnapshotById(snapshot.id);
+    }
+  };
 
   // Netflix's official Top 10 regularly charts older titles; the catalog-growth year floor must not drop them.
   if (job.source !== 'netflix_top10' && isReleaseDateBeforeMinYear(movieRecord.releaseDate, minReleaseYear)) {
-    await store.completeJob(job.id, {
+    return store.completeJob(job, {
       skipped: 'release_year_before_floor',
       tmdbId: movieRecord.tmdbId,
       minReleaseYear,
       releaseDate: movieRecord.releaseDate ? movieRecord.releaseDate.toISOString().slice(0, 10) : null,
       shadowMode: job.shadowMode ?? false,
-    });
-
-    if (shouldDeleteTmdbSnapshotAfterNormalize() && store.deleteSnapshotById) {
-      await store.deleteSnapshotById(String(job.payload.snapshotId));
-    }
-    return;
+    }, deleteSnapshot);
   }
 
   // Planner lanes only add titles the app can show: no artwork means the card is hidden anyway.
   if (PLANNER_SOURCE_SET.has(job.source) && !movieRecord.posterPath) {
-    await store.completeJob(job.id, { skipped: 'no_poster', tmdbId: movieRecord.tmdbId });
-    if (shouldDeleteTmdbSnapshotAfterNormalize() && store.deleteSnapshotById) {
-      await store.deleteSnapshotById(String(job.payload.snapshotId));
-    }
-    return;
+    return store.completeJob(job, { skipped: 'no_poster', tmdbId: movieRecord.tmdbId }, deleteSnapshot);
   }
 
-  if (!job.shadowMode) {
-    const savedMovie = await store.upsertMovie(movieRecord);
-    const availabilityRecords = buildPlatformAvailabilityRecords({
-      movieId: savedMovie.id,
-      details: snapshot.payload,
-      requestedRegions: filterAvailabilityRegions(Object.keys(snapshot.payload?.['watch/providers']?.results ?? {})),
-      capturedAt: deps.now(),
-    });
-    await store.replacePlatformAvailability(savedMovie.id, availabilityRecords);
+  return store.completeJob(job, {
+    tmdbId: movieRecord.tmdbId,
+    shadowMode: job.shadowMode ?? false,
+  }, async (writes) => {
+    if (!job.shadowMode) {
+      if (!writes.upsertMovie || !writes.replacePlatformAvailability) {
+        throw new Error('normalize jobs require movie and availability store methods');
+      }
+      const savedMovie = await writes.upsertMovie(movieRecord);
+      const availabilityRecords = buildPlatformAvailabilityRecords({
+        movieId: savedMovie.id,
+        details: snapshot.payload,
+        requestedRegions: filterAvailabilityRegions(Object.keys(snapshot.payload?.['watch/providers']?.results ?? {})),
+        capturedAt: deps.now(),
+      });
+      await writes.replacePlatformAvailability(savedMovie.id, availabilityRecords);
 
-    if (movieRecord.imdbId && job.priority >= DEEP_ENRICH_PRIORITY_THRESHOLD) {
-      await store.enqueueJob(
+      if (movieRecord.imdbId && job.priority >= DEEP_ENRICH_PRIORITY_THRESHOLD) {
+        await writes.enqueueJob(
+          buildDeepEnrichJobData({
+            source: job.source,
+            movieId: savedMovie.id,
+            tmdbId: movieRecord.tmdbId,
+            mediaType,
+            imdbId: movieRecord.imdbId,
+            region: job.region,
+            priority: job.priority,
+            shadowMode: false,
+            createdAt: deps.now(),
+          }),
+        );
+      }
+    } else if (movieRecord.imdbId && job.priority >= DEEP_ENRICH_PRIORITY_THRESHOLD) {
+      await writes.enqueueJob(
         buildDeepEnrichJobData({
           source: job.source,
-          movieId: savedMovie.id,
           tmdbId: movieRecord.tmdbId,
           mediaType,
           imdbId: movieRecord.imdbId,
           region: job.region,
           priority: job.priority,
-          shadowMode: false,
+          shadowMode: true,
           createdAt: deps.now(),
         }),
       );
     }
-  } else if (movieRecord.imdbId && job.priority >= DEEP_ENRICH_PRIORITY_THRESHOLD) {
-    await store.enqueueJob(
-      buildDeepEnrichJobData({
-        source: job.source,
-        tmdbId: movieRecord.tmdbId,
-        mediaType,
-        imdbId: movieRecord.imdbId,
-        region: job.region,
-        priority: job.priority,
-        shadowMode: true,
-        createdAt: deps.now(),
-      }),
-    );
-  }
 
-  await store.completeJob(job.id, {
-    tmdbId: movieRecord.tmdbId,
-    shadowMode: job.shadowMode ?? false,
+    await deleteSnapshot(writes);
   });
-
-  if (shouldDeleteTmdbSnapshotAfterNormalize() && store.deleteSnapshotById) {
-    await store.deleteSnapshotById(String(job.payload.snapshotId));
-  }
 };
 
 const processDeepEnrichJob = async (
@@ -1114,11 +1055,10 @@ const processDeepEnrichJob = async (
     if (shouldDeferForBudget) {
       const nextDay = deps.now();
       nextDay.setUTCHours(24, 5, 0, 0);
-      await store.deferJob(job.id, {
+      return store.deferJob(job, {
         availableAt: nextDay,
         reason: 'omdb_daily_budget_exhausted',
       });
-      return;
     }
   }
 
@@ -1132,103 +1072,105 @@ const processDeepEnrichJob = async (
   }
 
   if (!imdbId) {
-    await store.completeJob(job.id, { skipped: 'missing_imdb_id' });
-    return;
+    return store.completeJob(job, { skipped: 'missing_imdb_id' });
   }
 
   const omdbData = await deps.getRatings(imdbId);
   const returnedImdbId = typeof omdbData?.imdbID === 'string' ? omdbData.imdbID : null;
   if (returnedImdbId && returnedImdbId !== imdbId) {
-    await store.completeJob(job.id, {
+    return store.completeJob(job, {
       skipped: 'omdb_imdb_id_mismatch',
       requestedImdbId: imdbId,
       returnedImdbId,
       shadowMode: job.shadowMode ?? false,
     });
-    return;
   }
 
-  if (shouldStoreOmdbSnapshots()) {
-    await store.createSnapshot(
-      buildRawSnapshotData({
-        source: 'OMDB',
-        externalId: imdbId,
-        region: job.region,
-        payload: omdbData,
-        jobId: job.id,
-        capturedAt: deps.now(),
-      }),
-    );
-  }
-
-  if (!job.shadowMode) {
-    const update = buildDeepEnrichUpdate(omdbData);
-    if (movieId && store.updateMovieById) {
-      await store.updateMovieById(movieId, update);
-    } else if (tmdbId && store.updateMovieByTmdbId) {
-      const mediaType = job.payload.mediaType === 'tv' ? 'tv' : 'movie';
-      await store.updateMovieByTmdbId(tmdbId, mediaType, update);
-    }
-  }
-
-  await store.completeJob(job.id, {
+  return store.completeJob(job, {
     imdbId,
     shadowMode: job.shadowMode ?? false,
+  }, async (writes) => {
+    if (shouldStoreOmdbSnapshots()) {
+      await writes.createSnapshot(
+        buildRawSnapshotData({
+          source: 'OMDB',
+          externalId: imdbId,
+          region: job.region,
+          payload: omdbData,
+          jobId: job.id,
+          capturedAt: deps.now(),
+        }),
+      );
+    }
+
+    if (!job.shadowMode) {
+      const update = buildDeepEnrichUpdate(omdbData);
+      if (movieId && writes.updateMovieById) {
+        await writes.updateMovieById(movieId, update);
+      } else if (tmdbId && writes.updateMovieByTmdbId) {
+        const mediaType = job.payload.mediaType === 'tv' ? 'tv' : 'movie';
+        await writes.updateMovieByTmdbId(tmdbId, mediaType, update);
+      }
+    }
   });
 };
 
 export const runNextIngestionJob = async (
   store: IngestionStore,
   depsInput: PipelineDeps = {},
-) => {
+): Promise<IngestionWorkerTickResult> => {
   const deps = { ...defaultDeps, ...depsInput };
   const job = await store.claimNextJob(deps.now());
   if (!job) {
     return { processed: false };
   }
 
+  const identity = { jobId: job.id, type: job.type };
+  const claimLost = { processed: false, claimLost: true, ...identity };
   try {
+    let transitioned: boolean;
     switch (job.type) {
       case 'CATALOG_REFRESH':
-        await processCatalogRefreshJob(store, deps, job);
+        transitioned = await processCatalogRefreshJob(store, deps, job);
         break;
       case 'DISCOVER':
-        await processDeltaRefreshJob(store, deps, job);
+        transitioned = await processDeltaRefreshJob(store, deps, job);
         break;
       case 'FETCH':
-        await processFetchJob(store, deps, job);
+        transitioned = await processFetchJob(store, deps, job);
         break;
       case 'NORMALIZE':
-        await processNormalizeJob(store, deps, job);
+        transitioned = await processNormalizeJob(store, deps, job);
         break;
       case 'DEEP_ENRICH':
-        await processDeepEnrichJob(store, deps, job);
+        transitioned = await processDeepEnrichJob(store, deps, job);
         break;
       default:
         throw new Error(`Unsupported ingestion job type: ${job.type}`);
     }
 
-    return { processed: true, jobId: job.id, type: job.type };
+    return transitioned ? { processed: true, ...identity } : claimLost;
   } catch (error: any) {
     const now = deps.now();
     const attempts = (job.attempts ?? 0) + 1;
     const errorMessage = error instanceof Error ? error.message : String(error);
 
-    if (attempts >= job.maxAttempts) {
-      await store.deadLetterJob(job.id, { errorMessage });
-    } else {
-      await store.rescheduleJob(job.id, {
-        errorMessage,
-        availableAt: getBackoffDate(now, attempts),
-      });
+    const deadLettered = attempts >= job.maxAttempts;
+    const transitioned = deadLettered
+      ? await store.deadLetterJob(job, { errorMessage })
+      : await store.rescheduleJob(job, {
+          errorMessage,
+          availableAt: getBackoffDate(now, attempts),
+        });
+    if (!transitioned) {
+      return claimLost;
     }
 
     return {
       processed: true,
-      jobId: job.id,
-      type: job.type,
+      ...identity,
       failed: true,
-      deadLettered: attempts >= job.maxAttempts,
+      deadLettered,
       attempts,
       errorMessage,
     };
@@ -1237,6 +1179,7 @@ export const runNextIngestionJob = async (
 
 export type IngestionWorkerTickResult = {
   processed: boolean;
+  claimLost?: boolean;
   jobId?: string;
   type?: string;
   failed?: boolean;
@@ -1252,6 +1195,7 @@ export type IngestionWorkerSummary = {
   uptimeSeconds: number;
   attempts: number;
   emptyPolls: number;
+  lostClaims: number;
   processed: number;
   failed: number;
   deadLettered: number;
@@ -1265,6 +1209,7 @@ export const createWorkerStats = (startedAtMs = Date.now()) => ({
   startedAtMs,
   attempts: 0,
   emptyPolls: 0,
+  lostClaims: 0,
   processed: 0,
   failed: 0,
   deadLettered: 0,
@@ -1279,6 +1224,11 @@ export const recordWorkerTickResult = (
   result: IngestionWorkerTickResult | null | undefined,
 ) => {
   stats.attempts += 1;
+
+  if (result?.claimLost) {
+    stats.lostClaims += 1;
+    return;
+  }
 
   if (!result?.processed) {
     stats.emptyPolls += 1;
@@ -1316,6 +1266,7 @@ export const buildWorkerSummary = (
     uptimeSeconds,
     attempts: stats.attempts,
     emptyPolls: stats.emptyPolls,
+    lostClaims: stats.lostClaims,
     processed: stats.processed,
     failed: stats.failed,
     deadLettered: stats.deadLettered,
@@ -1406,7 +1357,7 @@ export const startIngestionWorker = (
         const result = await runIngestionWorkerTick(store, prisma);
         recordWorkerTickResult(stats, result);
 
-        if (!result?.processed) {
+        if (!result?.processed && !result?.claimLost) {
           break;
         }
 

@@ -40,6 +40,7 @@ test('normalize job persists tagline from TMDB details', async () => {
     async claimNextJob() {
       return {
         id: 'job_normalize_tagline',
+        claimToken: 'test-claim',
         type: 'NORMALIZE',
         status: 'RUNNING',
         source: 'schedule',
@@ -78,7 +79,10 @@ test('normalize job persists tagline from TMDB details', async () => {
     async enqueueJob() {
       return { id: 'job_deep_1', status: 'QUEUED', dedupeKey: 'deep_enrich:movie:77' };
     },
-    async completeJob() {},
+    async completeJob(claim, details, applyEffects) {
+      await applyEffects?.(this);
+      return true;
+    },
     async rescheduleJob() {
       throw new Error('normalize success should not reschedule');
     },
@@ -101,6 +105,7 @@ test('deep enrich persists plotFull from OMDb Plot', async () => {
     async claimNextJob() {
       return {
         id: 'job_enrich_plot',
+        claimToken: 'test-claim',
         type: 'DEEP_ENRICH',
         status: 'RUNNING',
         source: 'omdb_enqueue',
@@ -120,7 +125,10 @@ test('deep enrich persists plotFull from OMDb Plot', async () => {
     async updateMovieById(movieId, data) {
       updates.push({ movieId, data });
     },
-    async completeJob() {},
+    async completeJob(claim, details, applyEffects) {
+      await applyEffects?.(this);
+      return true;
+    },
     async rescheduleJob() {
       throw new Error('deep enrich success should not reschedule');
     },

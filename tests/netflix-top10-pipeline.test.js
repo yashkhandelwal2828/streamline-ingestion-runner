@@ -7,7 +7,7 @@ const { runNextIngestionJob } = loadTsModule('src/services/ingestion/pipeline.ts
 const normalizeStore = (source, upserts, completions) => ({
   async claimNextJob() {
     return {
-      id: 'job_norm', type: 'NORMALIZE', status: 'RUNNING', source, region: 'GLOBAL', priority: 250,
+      id: 'job_norm', claimToken: 'test-claim', type: 'NORMALIZE', status: 'RUNNING', source, region: 'GLOBAL', priority: 250,
       attempts: 0, maxAttempts: 3, shadowMode: false,
       payload: { snapshotId: 's1', tmdbId: 8355, mediaType: 'movie' },
     };
@@ -18,7 +18,11 @@ const normalizeStore = (source, upserts, completions) => ({
   async upsertMovie(movie) { upserts.push(movie); return { id: 1, ...movie }; },
   async replacePlatformAvailability() {},
   async enqueueJob() { return { id: 'x' }; },
-  async completeJob(id, result) { completions.push(result); },
+  async completeJob(claim, result, applyEffects) {
+    await applyEffects?.(this);
+    completions.push(result);
+    return true;
+  },
   async rescheduleJob() { throw new Error('unexpected'); },
   async deadLetterJob() { throw new Error('unexpected'); },
 });

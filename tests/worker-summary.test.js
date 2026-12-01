@@ -38,15 +38,17 @@ const {
 } = loadTsModule('src/services/ingestion/pipeline.ts');
 const { decideChainHop } = loadTsModule('src/scripts/ingestionWorkerChainDecision.ts');
 
-test('worker stats count empty ticks separately from processed jobs', () => {
+test('worker stats distinguish empty polls, lost claims, and processed jobs', () => {
   const stats = createWorkerStats(Date.parse('2026-10-20T10:00:00.000Z'));
 
   recordWorkerTickResult(stats, { processed: false });
   recordWorkerTickResult(stats, { processed: false });
   recordWorkerTickResult(stats, { processed: true, jobId: 'job_1', type: 'FETCH' });
+  recordWorkerTickResult(stats, { processed: false, claimLost: true, jobId: 'job_2', type: 'FETCH' });
 
-  assert.equal(stats.attempts, 3);
+  assert.equal(stats.attempts, 4);
   assert.equal(stats.emptyPolls, 2);
+  assert.equal(stats.lostClaims, 1);
   assert.equal(stats.processed, 1);
   assert.equal(stats.failed, 0);
   assert.deepEqual(stats.byType, { FETCH: { processed: 1, failed: 0 } });

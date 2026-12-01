@@ -87,6 +87,7 @@ model IngestionJob {
   maxAttempts      Int                @default(5)
   availableAt      DateTime           @default(now())
   lockedAt         DateTime?
+  claimToken       String?
   startedAt        DateTime?
   completedAt      DateTime?
   failedAt         DateTime?
