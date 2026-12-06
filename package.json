@@ -5,6 +5,7 @@
   "private": true,
   "license": "MIT",
   "scripts": {
+    "check": "npm run build && npm test",
     "build": "prisma generate && tsc",
     "start:worker": "node dist/worker.js",
     "ingestion:enqueue-daily": "node dist/scripts/ingestionEnqueueDaily.js",
