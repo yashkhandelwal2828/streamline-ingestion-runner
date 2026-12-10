@@ -224,3 +224,15 @@ model NetflixTitleMatch {
 
   @@unique([titleKey, mediaType])
 }
+
+// Daily TMDB popularity per title (from TMDB's daily id export). Joins to Movie by (tmdbId, mediaType)
+// at read time so Movie queries never depend on this table. Drives "Popular on <provider>" shelves.
+model TitlePopularity {
+  tmdbId      Int
+  mediaType   String   // "movie" or "tv"
+  popularity  Float
+  refreshedAt DateTime @default(now())
+
+  @@id([tmdbId, mediaType])
+  @@index([refreshedAt])
+}

@@ -1,0 +1,43 @@
+name: Title popularity (daily)
+
+# TMDB publishes its daily id export (id + popularity) around 08:00 UTC. The job reads yesterday's
+# file first, so any time of day works; 09:30 UTC keeps it fresh for Indian evening traffic.
+# Idempotent upsert: late or repeated runs are safe.
+on:
+  schedule:
+    - cron: '30 9 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Match and report only: no database writes'
+        required: false
+        default: 'false'
+
+concurrency:
+  group: title-popularity-daily
+  cancel-in-progress: false
+
+jobs:
+  title-popularity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --include=dev
+
+      - name: Build
+        run: npm run build
+
+      - name: Sync TMDB popularity
+        env:
+          NODE_ENV: production
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TITLE_POPULARITY_DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+        run: npm run ingestion:title-popularity

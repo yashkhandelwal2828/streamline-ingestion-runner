@@ -17,6 +17,7 @@
     "ingestion:enqueue-omdb": "node dist/scripts/ingestionEnqueueOmdb.js",
     "ingestion:netflix-top10": "node dist/scripts/netflixTop10Sync.js",
     "ingestion:netflix-top10-diagnose": "node dist/scripts/netflixTop10Diagnose.js",
+    "ingestion:title-popularity": "node dist/scripts/titlePopularitySync.js",
     "test": "node --test tests/**/*.test.js"
   },
   "dependencies": {
