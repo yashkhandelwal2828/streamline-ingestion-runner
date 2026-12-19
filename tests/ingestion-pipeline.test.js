@@ -33,6 +33,25 @@ const loadTsModule = (relativePath) => {
 
 const { runNextIngestionJob } = loadTsModule('src/services/ingestion/pipeline.ts');
 
+test('ingestion keeps unknown durations and season counts out of short-title filters', () => {
+  const {buildMovieRecordFromTmdb}=loadTsModule('src/services/ingestion/pipeline.ts');
+  for (const value of [null,undefined,0,'',-1,0.3,'n/a',false,2147483648]) {
+    assert.equal(buildMovieRecordFromTmdb({runtime:value},'movie').runtimeMinutes,null);
+    const show=buildMovieRecordFromTmdb({number_of_seasons:value,number_of_episodes:value},'tv');
+    assert.equal(show.totalEpisodes,null);
+    assert.equal(show.totalSeasons,null);
+  }
+  assert.equal(buildMovieRecordFromTmdb({runtime:'115'},'movie').runtimeMinutes,115);
+  assert.equal(buildMovieRecordFromTmdb({number_of_seasons:2},'tv').totalSeasons,2);
+});
+
+test('regional offers never inherit the global watch link',()=>{
+  const {applyRegionAvailabilityToMovies}=loadTsModule('src/services/ingestion/readModel.ts');
+  const rows=[[],[{providerName:'A'}],[{providerName:'A'},{providerName:'B',watchLink:'https://local.example'}]];
+  const result=applyRegionAvailabilityToMovies(rows.map(platformAvailability=>({platformAvailability,watchLink:'https://other.example'})));
+  assert.deepEqual(result.map(m=>m.watchLink),[null,null,'https://local.example']);
+});
+
 test('normalize job persists tagline from TMDB details', async () => {
   const upserts = [];
 

@@ -484,7 +484,12 @@ const collectMissingIdsFromExport = async (
   };
 };
 
-const buildMovieRecordFromTmdb = (details: Record<string, any>, mediaType: 'movie' | 'tv') => {
+function positiveCount(value:unknown) {
+  const n=typeof value==='string' && /^\d+$/.test(value) ? Number(value) : value;
+  return typeof n==='number' && Number.isInteger(n) && n>0 && n<=2147483647?n:null;
+}
+
+export const buildMovieRecordFromTmdb = (details: Record<string, any>, mediaType: 'movie' | 'tv') => {
   const imdbId = mediaType === 'movie' ? details.imdb_id ?? null : details.external_ids?.imdb_id ?? null;
   const credits = details.credits ?? {};
   const trailerUrl = buildYouTubeTrailerUrl(details.videos?.results ?? []);
@@ -511,17 +516,14 @@ const buildMovieRecordFromTmdb = (details: Record<string, any>, mediaType: 'movi
       details,
       requestedRegions: Object.keys(details?.['watch/providers']?.results ?? {}),
     }).map((entry) => entry.providerName),
-    runtimeMinutes:
-      mediaType === 'movie' && Number.isFinite(Number(details.runtime))
-        ? Number(details.runtime)
-        : null,
+    runtimeMinutes: mediaType==='movie' ? positiveCount(details.runtime) : null,
     director:
       mediaType === 'movie'
         ? credits.crew?.filter((person: any) => person.job === 'Director').map((person: any) => person.name) ?? []
         : details.created_by?.map((person: any) => person.name) ?? [],
     cast: credits.cast?.slice(0, 10).map((person: any) => person.name) ?? [],
-    totalSeasons: mediaType === 'tv' ? details.number_of_seasons ?? null : null,
-    totalEpisodes: mediaType === 'tv' ? details.number_of_episodes ?? null : null,
+    totalSeasons: mediaType === 'tv' ? positiveCount(details.number_of_seasons) : null,
+    totalEpisodes: mediaType === 'tv' ? positiveCount(details.number_of_episodes) : null,
     watchLink:
       details?.['watch/providers']?.results?.[normalizeRegion('IN')]?.link ??
       ((Object.values(details?.['watch/providers']?.results ?? {})[0] as any)?.link ?? null) ??

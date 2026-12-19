@@ -40,13 +40,10 @@ const waitFor = async (ms: number) =>
 
 const throttleTmdbRequest = async () => {
   const now = Date.now();
-  const waitMs = Math.max(0, nextAllowedTmdbRequestAt - now);
-  if (waitMs > 0) {
-    await waitFor(waitMs);
-  }
-
-  const effectiveSpacingMs = getTmdbBaseRequestSpacingMs() + rateLimitPenaltyMs;
-  nextAllowedTmdbRequestAt = Date.now() + effectiveSpacingMs;
+  // Reserve before waiting so simultaneous callers never wake in the same slot.
+  const slot = Math.max(now, nextAllowedTmdbRequestAt);
+  nextAllowedTmdbRequestAt = slot + getTmdbBaseRequestSpacingMs() + rateLimitPenaltyMs;
+  if (slot > now) await waitFor(slot - now);
 };
 
 const registerTmdbRateLimit = (retryAfterHeader?: string | number | null) => {

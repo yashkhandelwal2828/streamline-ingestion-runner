@@ -25,14 +25,14 @@ export const applyRegionAvailabilityToMovies = (movies: Array<Record<string, any
     const availability = Array.isArray(movie.platformAvailability) ? movie.platformAvailability : [];
     if (availability.length === 0) {
       const { platformAvailability, ...rest } = movie;
-      return rest;
+      return { ...rest, watchProviders: [], watchLink: null };
     }
 
     const { platformAvailability, ...rest } = movie;
     return {
       ...rest,
       watchProviders: availability.map((entry) => entry.providerName),
-      watchLink: availability[0]?.watchLink ?? rest.watchLink ?? null,
+      watchLink: availability.find(entry=>entry.watchLink)?.watchLink ?? null,
     };
   });
 };
