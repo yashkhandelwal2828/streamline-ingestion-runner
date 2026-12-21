@@ -1288,6 +1288,11 @@ export const startIngestionWorker = (
     staleRecoveryIntervalMs?: number;
     allowedJobTypes?: readonly string[];
     summaryIntervalMs?: number;
+    maxConsecutiveDbErrors?: number;
+    dbUnavailableCooldownMs?: number;
+    onFatalDbError?: (reason: string, error: unknown) => void;
+    recoverStaleJobs?: typeof recoverStaleRunningJobsWithRetry;
+    runTick?: typeof runIngestionWorkerTick;
   } = {},
 ) => {
   const pollIntervalMs = options.pollIntervalMs ?? 5_000;
@@ -1295,6 +1300,10 @@ export const startIngestionWorker = (
   const staleRecoveryMinutes = Math.max(5, options.staleRecoveryMinutes ?? 15);
   const staleRecoveryIntervalMs = Math.max(10_000, options.staleRecoveryIntervalMs ?? 60_000);
   const summaryIntervalMs = Math.max(10_000, options.summaryIntervalMs ?? 60_000);
+  const maxConsecutiveDbErrors = Math.max(0, options.maxConsecutiveDbErrors ?? 0);
+  const dbUnavailableCooldownMs = options.dbUnavailableCooldownMs ?? DATABASE_UNAVAILABLE_RETRY_COOLDOWN_MS;
+  const recoverStaleJobs = options.recoverStaleJobs ?? recoverStaleRunningJobsWithRetry;
+  const runTick = options.runTick ?? runIngestionWorkerTick;
   const store = createPrismaIngestionStore(prisma, {
     allowedJobTypes: options.allowedJobTypes,
   });
@@ -1304,6 +1313,8 @@ export const startIngestionWorker = (
   let nextRecoveryAt = 0;
   let nextSummaryAt = Date.now() + summaryIntervalMs;
   let pauseUntil = 0;
+  let consecutiveDbErrors = 0;
+  let fatalDbErrorFired = false;
   let activeTick: Promise<void> | null = null;
 
   const getBacklog = async (): Promise<number | null> => {
@@ -1345,7 +1356,7 @@ export const startIngestionWorker = (
       }
 
       if (now >= nextRecoveryAt) {
-        const recovered = await recoverStaleRunningJobsWithRetry(store, prisma, new Date(), {
+        const recovered = await recoverStaleJobs(store, prisma, new Date(), {
           staleAfterMinutes: staleRecoveryMinutes,
           limit: 25,
         });
@@ -1356,7 +1367,7 @@ export const startIngestionWorker = (
       }
 
       for (let i = 0; i < maxJobsPerTick; i += 1) {
-        const result = await runIngestionWorkerTick(store, prisma);
+        const result = await runTick(store, prisma);
         recordWorkerTickResult(stats, result);
 
         if (!result?.processed && !result?.claimLost) {
@@ -1376,6 +1387,7 @@ export const startIngestionWorker = (
           );
         }
       }
+      consecutiveDbErrors = 0;
     } catch (error) {
       stats.lastError = error instanceof Error ? error.message : String(error);
       if (isStorageLimitExceededError(error)) {
@@ -1385,16 +1397,27 @@ export const startIngestionWorker = (
             'Free database space or increase quota, then worker will retry automatically.',
         );
       } else if (isRetryablePrismaConnectionError(error)) {
-        pauseUntil = Date.now() + DATABASE_UNAVAILABLE_RETRY_COOLDOWN_MS;
-        console.error(
-          `Ingestion worker paused for ${DATABASE_UNAVAILABLE_RETRY_COOLDOWN_MS / 1000} seconds because the database is unreachable. ` +
-            'It will retry automatically.',
-        );
+        consecutiveDbErrors += 1;
+        if (maxConsecutiveDbErrors > 0 && consecutiveDbErrors >= maxConsecutiveDbErrors) {
+          fatalDbErrorFired = true;
+          stopped = true;
+          console.error(
+            `Ingestion worker aborting after ${consecutiveDbErrors} consecutive database connection failures.`,
+          );
+          options.onFatalDbError?.('database_unreachable', error);
+        } else {
+          pauseUntil = Date.now() + dbUnavailableCooldownMs;
+          console.error(
+            `Ingestion worker paused for ${dbUnavailableCooldownMs / 1000} seconds because the database is unreachable ` +
+              `(${consecutiveDbErrors}${maxConsecutiveDbErrors > 0 ? `/${maxConsecutiveDbErrors}` : ''}). ` +
+              'It will retry automatically.',
+          );
+        }
       } else {
         console.error('Ingestion worker loop failed:', error);
       }
     } finally {
-      if (Date.now() >= nextSummaryAt) {
+      if (!fatalDbErrorFired && Date.now() >= nextSummaryAt) {
         nextSummaryAt = Date.now() + summaryIntervalMs;
         await logSummary('interval');
       }

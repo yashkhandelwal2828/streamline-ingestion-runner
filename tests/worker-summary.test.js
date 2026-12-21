@@ -35,6 +35,7 @@ const {
   createWorkerStats,
   recordWorkerTickResult,
   buildWorkerSummary,
+  startIngestionWorker,
 } = loadTsModule('src/services/ingestion/pipeline.ts');
 const { decideChainHop } = loadTsModule('src/scripts/ingestionWorkerChainDecision.ts');
 
@@ -126,4 +127,89 @@ test('chain decision stops when the queue is drained, hops run out, or no summar
 test('chain decision falls back to processed count when backlog is unavailable', () => {
   assert.equal(decideChainHop({ processed: 3, backlog: null }, { depth: 0, maxHops: 1 }).shouldChain, true);
   assert.equal(decideChainHop({ processed: 0, backlog: null }, { depth: 0, maxHops: 1 }).shouldChain, false);
+});
+
+test('worker aborts after max consecutive unreachable DB errors', async () => {
+  let calls = 0;
+  let fatalReason = null;
+  let resolveFatal;
+  const fatalPromise = new Promise((resolve) => {
+    resolveFatal = resolve;
+  });
+
+  const dbError = Object.assign(
+    new Error("Can't reach database server at `ep-example.neon.tech:5432`"),
+    { code: 'P1001' },
+  );
+
+  const worker = startIngestionWorker({}, {
+    pollIntervalMs: 5,
+    summaryIntervalMs: 60_000,
+    dbUnavailableCooldownMs: 5,
+    maxConsecutiveDbErrors: 3,
+    recoverStaleJobs: async () => {
+      calls += 1;
+      throw dbError;
+    },
+    onFatalDbError: (reason) => {
+      fatalReason = reason;
+      resolveFatal();
+    },
+  });
+
+  await Promise.race([
+    fatalPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for fatal DB error')), 1000)),
+  ]);
+  worker.stop();
+  await worker.drain();
+
+  assert.equal(fatalReason, 'database_unreachable');
+  assert.equal(calls, 3);
+  assert.equal(worker.getSummary().lastError, dbError.message);
+});
+
+test('worker resets consecutive unreachable DB error count after a successful poll', async () => {
+  let calls = 0;
+  let fatalCalls = 0;
+  let resolveDone;
+  const donePromise = new Promise((resolve) => {
+    resolveDone = resolve;
+  });
+
+  const dbError = Object.assign(
+    new Error("Can't reach database server at `ep-example.neon.tech:5432`"),
+    { code: 'P1001' },
+  );
+
+  const worker = startIngestionWorker({}, {
+    pollIntervalMs: 5,
+    summaryIntervalMs: 60_000,
+    dbUnavailableCooldownMs: 5,
+    maxConsecutiveDbErrors: 2,
+    recoverStaleJobs: async () => 0,
+    runTick: async () => {
+      calls += 1;
+      if (calls === 1 || calls === 3) {
+        throw dbError;
+      }
+      if (calls === 4) {
+        resolveDone();
+      }
+      return { processed: false };
+    },
+    onFatalDbError: () => {
+      fatalCalls += 1;
+    },
+  });
+
+  await Promise.race([
+    donePromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for recovery poll')), 1000)),
+  ]);
+  worker.stop();
+  await worker.drain();
+
+  assert.equal(fatalCalls, 0);
+  assert.equal(calls, 4);
 });
