@@ -35,6 +35,7 @@ const {
   createWorkerStats,
   recordWorkerTickResult,
   buildWorkerSummary,
+  createCachedOmdbUsageGetter,
   startIngestionWorker,
 } = loadTsModule('src/services/ingestion/pipeline.ts');
 const { decideChainHop } = loadTsModule('src/scripts/ingestionWorkerChainDecision.ts');
@@ -212,4 +213,63 @@ test('worker resets consecutive unreachable DB error count after a successful po
 
   assert.equal(fatalCalls, 0);
   assert.equal(calls, 4);
+});
+
+test('chain decision does not chain after an idle queue_empty exit', () => {
+  assert.equal(decideChainHop({ reason: 'queue_empty', processed: 5, backlog: null }, { depth: 0, maxHops: 24 }).shouldChain, false);
+});
+
+test('worker exits cleanly after max consecutive empty polls and resets after work', async () => {
+  let calls = 0;
+  let idleReason = null;
+  let resolveIdle;
+  const idlePromise = new Promise((resolve) => {
+    resolveIdle = resolve;
+  });
+
+  const worker = startIngestionWorker({}, {
+    pollIntervalMs: 5,
+    summaryIntervalMs: 60_000,
+    maxEmptyPolls: 2,
+    recoverStaleJobs: async () => 0,
+    runTick: async () => {
+      calls += 1;
+      if (calls === 2) {
+        return { processed: true, jobId: 'job_1', type: 'FETCH' };
+      }
+      return { processed: false };
+    },
+    onIdleExit: (reason) => {
+      idleReason = reason;
+      resolveIdle();
+    },
+  });
+
+  await Promise.race([
+    idlePromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timed out waiting for idle exit')), 1000)),
+  ]);
+  worker.stop();
+  await worker.drain();
+
+  assert.equal(idleReason, 'queue_empty');
+  // Poll 1: empty (1/2); poll 2: processed (0/2); poll 3: empty (1/2); poll 4: empty (2/2)
+  assert.equal(calls, 4);
+});
+
+test('cached OMDb usage getter refreshes after call threshold or UTC day change', async () => {
+  let calls = 0;
+  const getUsage = createCachedOmdbUsageGetter(async () => {
+    calls += 1;
+    return { regular: calls, retries: 0, total: calls };
+  }, 2);
+
+  const day1 = new Date('2026-12-22T01:00:00.000Z');
+  const day2 = new Date('2026-12-23T01:00:00.000Z');
+
+  assert.equal((await getUsage(day1)).regular, 1);
+  assert.equal((await getUsage(day1)).regular, 1);
+  assert.equal((await getUsage(day1)).regular, 2);
+  assert.equal((await getUsage(day2)).regular, 3);
+  assert.equal(calls, 3);
 });

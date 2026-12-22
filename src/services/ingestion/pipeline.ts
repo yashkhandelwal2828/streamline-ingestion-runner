@@ -1279,6 +1279,29 @@ export const buildWorkerSummary = (
   };
 };
 
+export const createCachedOmdbUsageGetter = (
+  getOmdbUsage: (now?: Date) => Promise<{ regular: number; retries: number; total: number }>,
+  refreshEveryCalls = 50,
+) => {
+  let cachedDay: string | null = null;
+  let cachedUsage: { regular: number; retries: number; total: number } | null = null;
+  let callsSinceRefresh = 0;
+
+  return async (now = new Date()) => {
+    const day = now.toISOString().slice(0, 10);
+    if (cachedUsage && cachedDay === day && callsSinceRefresh < refreshEveryCalls) {
+      callsSinceRefresh += 1;
+      return cachedUsage;
+    }
+
+    const fresh = await getOmdbUsage(now);
+    cachedDay = day;
+    cachedUsage = fresh;
+    callsSinceRefresh = 1;
+    return fresh;
+  };
+};
+
 export const startIngestionWorker = (
   prisma: PrismaClient,
   options: {
@@ -1289,8 +1312,10 @@ export const startIngestionWorker = (
     allowedJobTypes?: readonly string[];
     summaryIntervalMs?: number;
     maxConsecutiveDbErrors?: number;
+    maxEmptyPolls?: number;
     dbUnavailableCooldownMs?: number;
     onFatalDbError?: (reason: string, error: unknown) => void;
+    onIdleExit?: (reason: string) => void;
     recoverStaleJobs?: typeof recoverStaleRunningJobsWithRetry;
     runTick?: typeof runIngestionWorkerTick;
   } = {},
@@ -1301,12 +1326,16 @@ export const startIngestionWorker = (
   const staleRecoveryIntervalMs = Math.max(10_000, options.staleRecoveryIntervalMs ?? 60_000);
   const summaryIntervalMs = Math.max(10_000, options.summaryIntervalMs ?? 60_000);
   const maxConsecutiveDbErrors = Math.max(0, options.maxConsecutiveDbErrors ?? 0);
+  const maxEmptyPolls = Math.max(0, options.maxEmptyPolls ?? 0);
   const dbUnavailableCooldownMs = options.dbUnavailableCooldownMs ?? DATABASE_UNAVAILABLE_RETRY_COOLDOWN_MS;
   const recoverStaleJobs = options.recoverStaleJobs ?? recoverStaleRunningJobsWithRetry;
   const runTick = options.runTick ?? runIngestionWorkerTick;
-  const store = createPrismaIngestionStore(prisma, {
+  const baseStore = createPrismaIngestionStore(prisma, {
     allowedJobTypes: options.allowedJobTypes,
   });
+  const store = baseStore.getOmdbUsage
+    ? { ...baseStore, getOmdbUsage: createCachedOmdbUsageGetter(baseStore.getOmdbUsage) }
+    : baseStore;
   const stats = createWorkerStats();
   let timer: NodeJS.Timeout | null = null;
   let stopped = false;
@@ -1314,7 +1343,9 @@ export const startIngestionWorker = (
   let nextSummaryAt = Date.now() + summaryIntervalMs;
   let pauseUntil = 0;
   let consecutiveDbErrors = 0;
+  let consecutiveEmptyPolls = 0;
   let fatalDbErrorFired = false;
+  let idleExitFired = false;
   let activeTick: Promise<void> | null = null;
 
   const getBacklog = async (): Promise<number | null> => {
@@ -1371,8 +1402,10 @@ export const startIngestionWorker = (
         recordWorkerTickResult(stats, result);
 
         if (!result?.processed && !result?.claimLost) {
+          consecutiveEmptyPolls += 1;
           break;
         }
+        consecutiveEmptyPolls = 0;
 
         if (result.failed) {
           console.warn(
@@ -1388,6 +1421,14 @@ export const startIngestionWorker = (
         }
       }
       consecutiveDbErrors = 0;
+      if (maxEmptyPolls > 0 && consecutiveEmptyPolls >= maxEmptyPolls) {
+        idleExitFired = true;
+        stopped = true;
+        console.log(
+          `Ingestion worker exiting cleanly after ${consecutiveEmptyPolls} consecutive empty polls.`,
+        );
+        options.onIdleExit?.('queue_empty');
+      }
     } catch (error) {
       stats.lastError = error instanceof Error ? error.message : String(error);
       if (isStorageLimitExceededError(error)) {
@@ -1417,7 +1458,7 @@ export const startIngestionWorker = (
         console.error('Ingestion worker loop failed:', error);
       }
     } finally {
-      if (!fatalDbErrorFired && Date.now() >= nextSummaryAt) {
+      if (!fatalDbErrorFired && !idleExitFired && Date.now() >= nextSummaryAt) {
         nextSummaryAt = Date.now() + summaryIntervalMs;
         await logSummary('interval');
       }

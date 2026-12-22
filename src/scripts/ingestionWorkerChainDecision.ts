@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export type WorkerSummarySnapshot = {
+  reason?: string;
   processed?: number;
   failed?: number;
   backlog?: number | null;
@@ -24,7 +25,7 @@ export const decideChainHop = (
   const backlog = typeof summary?.backlog === 'number' ? summary.backlog : processed > 0 ? 1 : 0;
 
   return {
-    shouldChain: summary !== null && backlog > 0 && depth < maxHops,
+    shouldChain: summary !== null && summary.reason !== 'queue_empty' && backlog > 0 && depth < maxHops,
     depth,
     nextDepth: depth + 1,
     maxHops,

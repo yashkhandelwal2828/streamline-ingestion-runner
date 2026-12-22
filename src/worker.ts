@@ -17,6 +17,7 @@ const staleRecoveryMinutes = Number.parseInt(String(process.env.INGESTION_STALE_
 const staleRecoveryIntervalMs = Number.parseInt(String(process.env.INGESTION_STALE_RECOVERY_INTERVAL_MS ?? 1800000), 10);
 const summaryIntervalMs = Number.parseInt(String(process.env.INGESTION_WORKER_SUMMARY_INTERVAL_MS ?? 60000), 10);
 const maxConsecutiveDbErrors = Number.parseInt(String(process.env.INGESTION_MAX_CONSECUTIVE_DB_ERRORS ?? 3), 10);
+const maxEmptyPolls = Number.parseInt(String(process.env.INGESTION_MAX_EMPTY_POLLS ?? 3), 10);
 const burstSeconds = Number.parseInt(String(process.env.INGESTION_WORKER_BURST_SECONDS ?? ''), 10);
 const summaryFile = process.env.INGESTION_WORKER_SUMMARY_FILE?.trim();
 const allowedJobTypes = parseIngestionAllowedJobTypes();
@@ -44,12 +45,14 @@ const writeSummaryFile = (summary: IngestionWorkerSummary) => {
 const effectivePollIntervalMs = Number.isFinite(pollIntervalMs) && pollIntervalMs > 0 ? pollIntervalMs : 300000;
 const effectiveMaxJobsPerTick = Number.isFinite(maxJobsPerTick) && maxJobsPerTick > 0 ? maxJobsPerTick : 1;
 const effectiveMaxConsecutiveDbErrors = Number.isFinite(maxConsecutiveDbErrors) && maxConsecutiveDbErrors >= 0 ? maxConsecutiveDbErrors : 3;
+const effectiveMaxEmptyPolls = Number.isFinite(maxEmptyPolls) && maxEmptyPolls >= 0 ? maxEmptyPolls : 3;
 
 console.log(`Ingestion worker process starting (${describeIngestionRolloutMode(getIngestionRolloutMode())}).`);
 console.log(
   `Worker config: maxJobsPerTick=${effectiveMaxJobsPerTick} pollIntervalMs=${effectivePollIntervalMs} ` +
     `summaryIntervalMs=${Number.isFinite(summaryIntervalMs) && summaryIntervalMs > 0 ? summaryIntervalMs : 60000}` +
     ` maxConsecutiveDbErrors=${effectiveMaxConsecutiveDbErrors}` +
+    ` maxEmptyPolls=${effectiveMaxEmptyPolls}` +
     `${Number.isFinite(burstSeconds) && burstSeconds > 0 ? ` burstSeconds=${burstSeconds}` : ''}.`,
 );
 if (shouldRunCronScheduler()) {
@@ -70,9 +73,15 @@ const loop = startIngestionWorker(prisma, {
   summaryIntervalMs: Number.isFinite(summaryIntervalMs) && summaryIntervalMs > 0 ? summaryIntervalMs : 60000,
   allowedJobTypes,
   maxConsecutiveDbErrors: effectiveMaxConsecutiveDbErrors,
+  maxEmptyPolls: effectiveMaxEmptyPolls,
   onFatalDbError: (reason) => {
     setImmediate(() => {
       void shutdown(reason, 1);
+    });
+  },
+  onIdleExit: (reason) => {
+    setImmediate(() => {
+      void shutdown(reason, 0);
     });
   },
 });

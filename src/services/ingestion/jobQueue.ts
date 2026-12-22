@@ -740,7 +740,10 @@ export const createPrismaIngestionStore = (
         throw new Error('findMovieById requires Prisma movie support');
       }
 
-      return prisma.movie.findUnique({ where: { id: movieId } });
+      return prisma.movie.findUnique({
+        where: { id: movieId },
+        select: { id: true, imdbId: true },
+      });
     },
     async updateMovieById(movieId: number, data: Record<string, any>) {
       if (!prisma.movie) {

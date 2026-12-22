@@ -2,7 +2,7 @@ name: Process ingestion queue
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '0 * * * *'
   workflow_dispatch:
     inputs:
       chain_depth:
@@ -32,7 +32,8 @@ jobs:
       INGESTION_POLL_INTERVAL_MS: '5000'
       INGESTION_MAX_JOBS_PER_TICK: '5'
       INGESTION_STALE_RECOVERY_MINUTES: '15'
-      INGESTION_STALE_RECOVERY_INTERVAL_MS: '60000'
+      INGESTION_STALE_RECOVERY_INTERVAL_MS: '900000'
+      INGESTION_MAX_EMPTY_POLLS: '3'
       INGESTION_LANGUAGE_MODE: weighted
       INGESTION_LANGUAGE_WEIGHTS: 'hi:100,en:20,ta:15,te:15,ml:10'
       INGESTION_FALLBACK_TO_GLOBAL: 'true'
