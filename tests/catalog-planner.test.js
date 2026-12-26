@@ -46,7 +46,7 @@ const deps = (prisma, jobs) => ({
   prisma,
   now: () => new Date('2026-11-09T00:10:00Z'),
   log: () => {},
-  enqueue: async (job) => { jobs.push(job); },
+  enqueueJobs: async (batch) => { jobs.push(...batch); },
   discover: async (mediaType, page, { language }) => (language || page > 1 ? [] : [{ id: 100, poster_path: '/a.jpg' }, { id: 101, poster_path: null }]),
   exportEntries: async (mediaType) => ({ dateKey: 'x', entries: [{ id: 7, popularity: 9 }, { id: 8, popularity: 5 }] }),
 });
@@ -93,4 +93,51 @@ test('parseSizeSetting reads Neon size settings', () => {
   assert.equal(parseSizeSetting('300'), 300 * 1024 ** 2);
   assert.equal(parseSizeSetting(null), null);
   assert.equal(parseSizeSetting('unlimited'), null);
+});
+
+test('planner batches by page and lane, trimming the last page to the remaining target', async () => {
+  const prisma = fakePrisma({ stubs: [{ tmdbId: 55, mediaType: 'tv' }, { tmdbId: 66, mediaType: 'movie' }] });
+  const batches = [];
+  const summary = await runCatalogPlanner({
+    ...deps(prisma, []),
+    discover: async (_, page) => Array.from({ length: 5 }, (_, i) => ({ id: page * 10 + i, poster_path: '/a.jpg' })),
+    exportEntries: async () => ({ dateKey: 'x', entries: Array.from({ length: 20 }, (_, i) => ({ id: i + 200, popularity: 1 })) }),
+    enqueueJobs: async (batch) => {
+      assert.ok(batch.every(job => job.availableAt.toISOString() === '2026-11-09T00:10:00.000Z'));
+      batches.push(batch);
+      return 0; // All keys already active. Attempted titles still consume the lane allowance.
+    },
+  }, { ...config, dailyBudget: 80 });
+  assert.deepEqual(batches.map(batch => batch.map(job => job.payload.tmdbId)),
+    [[10, 11, 12, 13, 14], [20, 21, 22], [55, 66], [200, 201, 202, 203, 204, 205], [200, 201, 202, 203]]);
+  assert.deepEqual(batches.map(batch => batch[0].priority), [260, 260, 240, 210, 210]);
+  assert.deepEqual(batches[2].map(job => job.payload.mediaType), ['tv', 'movie']);
+  assert.deepEqual(summary.enqueued, { new: 8, repair: 2, backfill: 10 });
+  assert.equal(summary.spent, 20);
+  assert.deepEqual(prisma.snapshots[0].payload, { movieOffset: 0, movieTotal: 20, tvOffset: 0, tvTotal: 20 });
+});
+
+test('failed final backfill batch preserves the previous checkpoint and can be replayed', async () => {
+  const prisma = fakePrisma();
+  const previous = { payload: { movieOffset: 1, tvOffset: 1 } };
+  prisma.snapshots.push(previous);
+  const active = new Set();
+  let fail = true;
+  const run = () => runCatalogPlanner({
+    ...deps(prisma, []),
+    enqueueJobs: async (batch) => {
+      if (fail && batch[0].source === 'catalog_backfill' && batch[0].payload.mediaType === 'tv') {
+        throw new Error('connection dropped');
+      }
+      batch.forEach(job => active.add(job.dedupeKey));
+    },
+  }, { ...config, dailyBudget: 40 });
+  await assert.rejects(run(), /connection dropped/);
+  assert.deepEqual(prisma.snapshots, [previous]);
+  assert.equal(active.size, 4);
+  fail = false;
+  await run();
+  assert.equal(active.size, 6);
+  assert.equal(prisma.snapshots.length, 1);
+  assert.equal(prisma.snapshots[0].payload.tvTotal, 2);
 });
