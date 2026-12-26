@@ -12,8 +12,7 @@ type OmdbEnqueueStore = {
   countQueuedAndRunningJobs: () => Promise<number>;
   countQueuedJobsByType: (type: string) => Promise<number>;
   countMoviesCreatedSince: (since: Date) => Promise<number>;
-  findActiveJobByDedupeKey: (dedupeKey: string) => Promise<{ id: string } | null>;
-  createJob: (data: Record<string, unknown>) => Promise<{ id: string }>;
+  enqueueJobs: (jobs: ReturnType<typeof buildDeepEnrichJobData>[]) => Promise<number>;
 };
 
 export const shouldDeferOmdbEnqueue = async (
@@ -128,35 +127,20 @@ export const enqueueOmdbBackfill = async (
   );
 
   const candidates = await findMoviesNeedingOmdbEnrichment(prisma, maxEnqueue);
-  let created = 0;
-  let skipped = 0;
-
-  for (const movie of candidates) {
-    if (!movie.imdbId) {
-      skipped += 1;
-      continue;
-    }
-
-    const mediaType = movie.mediaType === 'tv' ? 'tv' : 'movie';
-    const jobData = buildDeepEnrichJobData({
+  const jobs = candidates.flatMap((movie) => {
+    if (!movie.imdbId) return [];
+    return [buildDeepEnrichJobData({
       source: 'omdb_enqueue',
       movieId: movie.id,
       tmdbId: movie.tmdbId,
-      mediaType,
+      mediaType: movie.mediaType === 'tv' ? 'tv' : 'movie',
       imdbId: movie.imdbId,
       priority: 220,
       createdAt: now,
-    });
-
-    const existing = await store.findActiveJobByDedupeKey(jobData.dedupeKey);
-    if (existing) {
-      skipped += 1;
-      continue;
-    }
-
-    await store.createJob(jobData);
-    created += 1;
-  }
+    })];
+  });
+  const created = await store.enqueueJobs(jobs);
+  const skipped = candidates.length - created;
 
   logger.info(
     `OMDb enqueue complete: created=${created}, skipped=${skipped}, remainingBudget=${remainingBudget - created}, usage=${usage.regular}/${dailyLimit}.`,

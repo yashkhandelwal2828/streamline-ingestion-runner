@@ -82,7 +82,7 @@ export type IngestionClaim = {
 
 export type IngestionJobEffects = {
   enqueueJob: (job: Record<string, any>) => Promise<any>;
-  enqueueJobs: (jobs: Record<string, any>[]) => Promise<void>;
+  enqueueJobs: (jobs: Record<string, any>[]) => Promise<number>;
   createSnapshot: (snapshot: Record<string, any>) => Promise<any>;
   deleteSnapshotById?: (snapshotId: string) => Promise<number>;
   upsertMovie?: (movie: Record<string, any>) => Promise<{ id: number } & Record<string, any>>;
@@ -444,12 +444,13 @@ export const createPrismaIngestionStore = (
     },
     async enqueueJobs(jobs: Record<string, any>[]) {
       if (jobs.length === 0) {
-        return;
+        return 0;
       }
       if (!prisma.ingestionJob.findMany || !prisma.ingestionJob.createMany) {
         throw new Error('enqueueJobs requires Prisma ingestionJob.findMany and createMany support');
       }
 
+      let created = 0;
       // Keep each query below PostgreSQL's parameter limit for large catalog batches.
       for (let offset = 0; offset < jobs.length; offset += ENQUEUE_BATCH_SIZE) {
         const batch = jobs.slice(offset, offset + ENQUEUE_BATCH_SIZE);
@@ -469,9 +470,11 @@ export const createPrismaIngestionStore = (
           return true;
         });
         if (newJobs.length > 0) {
-          await prisma.ingestionJob.createMany({ data: newJobs });
+          const result = await prisma.ingestionJob.createMany({ data: newJobs });
+          created += result.count;
         }
       }
+      return created;
     },
     async findActiveCatalogIngestionJob() {
       if (!prisma.ingestionJob.findFirst) {
