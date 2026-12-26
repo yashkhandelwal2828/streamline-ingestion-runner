@@ -38,6 +38,30 @@ const {
 } = loadTsModule('src/services/ingestion/queueConfig.ts');
 const { shouldDeferOmdbEnqueue } = loadTsModule('src/services/ingestion/omdbEnqueue.ts');
 
+test('ingestion writes request only IDs while preserving snapshot and movie data', async () => {
+  const snapshot = { payload: { title: 'Example' } };
+  const movie = { tmdbId: 42, mediaType: 'movie', title: 'Example' };
+  const enrichment = { plotFull: 'A longer story.' };
+  const writes = [];
+  const record = (id) => async (args) => {
+    writes.push(args);
+    return { id };
+  };
+  const store = createPrismaIngestionStore({
+    ingestionSnapshot: { create: record('snapshot-1') },
+    movie: { upsert: record(7), update: record(7) },
+  });
+
+  assert.equal((await store.createSnapshot(snapshot)).id, 'snapshot-1');
+  const saved = await store.upsertMovie(movie);
+  assert.equal(saved.id, 7);
+  await store.updateMovieById(saved.id, enrichment);
+  await store.updateMovieByTmdbId(movie.tmdbId, movie.mediaType, enrichment);
+
+  assert.deepEqual(writes.map((args) => args.data ?? args.create), [snapshot, movie, enrichment, enrichment]);
+  for (const { select } of writes) assert.deepEqual(select, { id: true });
+});
+
 test('parseIngestionAllowedJobTypes filters unknown values', () => {
   assert.deepEqual(
     parseIngestionAllowedJobTypes({ INGESTION_ALLOWED_JOB_TYPES: 'FETCH,NORMALIZE,NOT_REAL' }),

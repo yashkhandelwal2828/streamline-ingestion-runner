@@ -83,13 +83,13 @@ export type IngestionClaim = {
 export type IngestionJobEffects = {
   enqueueJob: (job: Record<string, any>) => Promise<any>;
   enqueueJobs: (jobs: Record<string, any>[]) => Promise<number>;
-  createSnapshot: (snapshot: Record<string, any>) => Promise<any>;
+  createSnapshot: (snapshot: Record<string, any>) => Promise<{ id: string }>;
   deleteSnapshotById?: (snapshotId: string) => Promise<number>;
-  upsertMovie?: (movie: Record<string, any>) => Promise<{ id: number } & Record<string, any>>;
+  upsertMovie?: (movie: Record<string, any>) => Promise<{ id: number }>;
   replacePlatformAvailability?: (movieId: number, records: Array<Record<string, any>>) => Promise<any>;
   setInternalState?: (key: string, value: unknown, now?: Date) => Promise<any>;
-  updateMovieById?: (movieId: number, data: Record<string, any>) => Promise<any>;
-  updateMovieByTmdbId?: (tmdbId: number, mediaType: 'movie' | 'tv', data: Record<string, any>) => Promise<any>;
+  updateMovieById?: (movieId: number, data: Record<string, any>) => Promise<{ id: number }>;
+  updateMovieByTmdbId?: (tmdbId: number, mediaType: 'movie' | 'tv', data: Record<string, any>) => Promise<{ id: number }>;
 };
 
 type IngestionJobRecord = {
@@ -636,7 +636,7 @@ export const createPrismaIngestionStore = (
         throw new Error('createSnapshot requires Prisma ingestionSnapshot support');
       }
 
-      return prisma.ingestionSnapshot.create({ data });
+      return prisma.ingestionSnapshot.create({ data, select: { id: true } });
     },
     async getSnapshotById(snapshotId: string) {
       if (!prisma.ingestionSnapshot) {
@@ -672,6 +672,7 @@ export const createPrismaIngestionStore = (
         },
         update: posterPath ? movie : withoutPoster,
         create: movie,
+        select: { id: true },
       });
     },
     async getMovieCount() {
@@ -756,6 +757,7 @@ export const createPrismaIngestionStore = (
       return prisma.movie.update({
         where: { id: movieId },
         data,
+        select: { id: true },
       });
     },
     async updateMovieByTmdbId(tmdbId: number, mediaType: 'movie' | 'tv', data: Record<string, any>) {
@@ -771,6 +773,7 @@ export const createPrismaIngestionStore = (
           },
         },
         data,
+        select: { id: true },
       });
     },
     async replayJob(jobId: string, now = new Date()) {
