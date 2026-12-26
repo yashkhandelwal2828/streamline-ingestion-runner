@@ -743,7 +743,9 @@ const processCatalogRefreshJob = async (
     languageMode,
     languageWeights: useLanguageWeights ? languageWeights : [],
     minReleaseYear,
-  }, (writes) => writes.enqueueJobs(batch));
+  }, async (writes) => {
+    await writes.enqueueJobs(batch);
+  });
 };
 
 const processBootstrapExportJob = async (
@@ -907,7 +909,9 @@ const processDeltaRefreshJob = async (
     languageMode,
     languageWeights: useLanguageWeights ? languageWeights : [],
     minReleaseYear,
-  }, (writes) => writes.enqueueJobs(batch));
+  }, async (writes) => {
+    await writes.enqueueJobs(batch);
+  });
 };
 
 const processFetchJob = async (
