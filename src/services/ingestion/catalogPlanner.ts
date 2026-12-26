@@ -89,7 +89,7 @@ export const scanExport = async (
 
 export type PlannerDeps = {
   prisma: PrismaClient;
-  enqueue: (data: Record<string, any>) => Promise<unknown>;
+  enqueueJobs: (jobs: ReturnType<typeof buildFetchJobData>[]) => Promise<unknown>;
   discover: (mediaType: 'movie' | 'tv', page: number, options: { from: string; to: string; language?: string }) => Promise<Array<{ id: number; poster_path?: string | null }>>;
   exportEntries: (mediaType: 'movie' | 'tv', now: Date) => Promise<{ dateKey: string; entries: ExportEntry[] }>;
   now?: () => Date;
@@ -115,8 +115,8 @@ const findMissingIds = async (prisma: PrismaClient, ids: number[], mediaType: 'm
   return ids.filter((id) => !existing.has(id));
 };
 
-const enqueueFetch = async (deps: PlannerDeps, lane: keyof typeof PLANNER_SOURCES, mediaType: 'movie' | 'tv', tmdbId: number, now: Date) =>
-  deps.enqueue(buildFetchJobData({ source: PLANNER_SOURCES[lane], tmdbId, mediaType, region: 'IN', priority: PRIORITY[lane], createdAt: now }));
+const fetchJob = (lane: keyof typeof PLANNER_SOURCES, mediaType: 'movie' | 'tv', tmdbId: number, now: Date) =>
+  buildFetchJobData({ source: PLANNER_SOURCES[lane], tmdbId, mediaType, region: 'IN', priority: PRIORITY[lane], createdAt: now });
 
 export const runCatalogPlanner = async (deps: PlannerDeps, config: PlannerConfig = readPlannerConfig()) => {
   const now = deps.now ? deps.now() : new Date();
@@ -164,10 +164,11 @@ export const runCatalogPlanner = async (deps: PlannerDeps, config: PlannerConfig
         results.forEach((item) => seen.add(`${pass.mediaType}:${item.id}`));
         const missing = await findMissingIds(prisma, results.map((item) => item.id), pass.mediaType);
         fullyKnownPages = missing.length === 0 ? fullyKnownPages + 1 : 0;
-        for (const id of missing) {
-          if (newCount >= targets.new) break;
-          await enqueueFetch(deps, 'new', pass.mediaType, id, now);
-          newCount += 1;
+        const picked = missing.slice(0, targets.new - newCount);
+        if (picked.length) {
+          await deps.enqueueJobs(picked.map(id => fetchJob('new', pass.mediaType, id, now)));
+          // The budget counts attempted titles, including those already active in the queue.
+          newCount += picked.length;
         }
         // Three pages in a row we already have: this pass is caught up.
         if (fullyKnownPages >= 3) break;
@@ -193,8 +194,9 @@ export const runCatalogPlanner = async (deps: PlannerDeps, config: PlannerConfig
        ORDER BY "createdAt" DESC, "releaseDate" DESC NULLS LAST
        LIMIT $1`, repairTarget)
     : [];
-  for (const row of repairRows) {
-    await enqueueFetch(deps, 'repair', row.mediaType === 'tv' ? 'tv' : 'movie', row.tmdbId, now);
+  if (repairRows.length) {
+    await deps.enqueueJobs(repairRows.map(row =>
+      fetchJob('repair', row.mediaType === 'tv' ? 'tv' : 'movie', row.tmdbId, now)));
   }
   spent += repairRows.length;
 
@@ -211,7 +213,9 @@ export const runCatalogPlanner = async (deps: PlannerDeps, config: PlannerConfig
       const exported = await deps.exportEntries(mediaType, now);
       const scan = await scanExport(exported.entries, checkpoint[`${mediaType}Offset`] ?? 0, split[mediaType], config.maxExportScanPerRun,
         (ids) => findMissingIds(prisma, ids, mediaType));
-      for (const id of scan.picked) await enqueueFetch(deps, 'backfill', mediaType, id, now);
+      if (scan.picked.length) {
+        await deps.enqueueJobs(scan.picked.map(id => fetchJob('backfill', mediaType, id, now)));
+      }
       backfillCount += scan.picked.length;
       nextCheckpoint[`${mediaType}Offset`] = scan.nextOffset;
       nextCheckpoint[`${mediaType}Total`] = exported.entries.length;

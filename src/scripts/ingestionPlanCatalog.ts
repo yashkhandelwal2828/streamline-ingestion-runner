@@ -11,7 +11,7 @@ const main = async () => {
     console.log(`[${SCRIPT_NAME}] config`, JSON.stringify(config));
     await runCatalogPlanner({
       prisma,
-      enqueue: (data) => store.enqueueJob(data),
+      enqueueJobs: (jobs) => store.enqueueJobs(jobs),
       discover: (mediaType, page, options) => discoverReleasedBetween(mediaType, page, options),
       exportEntries: (mediaType, now) => getDailyExportEntries(mediaType, now),
     }, config);
